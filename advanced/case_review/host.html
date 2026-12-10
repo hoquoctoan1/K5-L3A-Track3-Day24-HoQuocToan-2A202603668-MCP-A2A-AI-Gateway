@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MCP Apps demo host · case-review</title>
+<style>
+  /* Tác dụng: bố cục host: danh sách case bên trái, iframe app ở giữa, log JSON-RPC dưới. */
+  :root { --fg:#1d2433; --muted:#667085; --line:#e4e7ec; --soft:#f6f7f9; --accent:#2e548a; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.45 system-ui, "Segoe UI", sans-serif; color:var(--fg); background:var(--soft);
+         display:grid; grid-template-columns:300px 1fr; height:100vh; }
+  aside { border-right:1px solid var(--line); background:#fff; overflow:auto; }
+  aside header { padding:12px 14px; border-bottom:1px solid var(--line); }
+  aside h1 { font-size:15px; margin:0; }
+  aside p { margin:2px 0 0; color:var(--muted); font-size:12px; }
+  input { width:100%; margin-top:8px; padding:5px 8px; border:1px solid var(--line); border-radius:6px; font:inherit; }
+  ul { list-style:none; margin:0; padding:0; }
+  li { padding:7px 14px; border-bottom:1px solid var(--line); cursor:pointer; }
+  li:hover, li.active { background:#eef4ff; }
+  li b { font-family:ui-monospace, Consolas, monospace; font-size:12px; }
+  li span { display:block; color:var(--muted); font-size:12px; }
+  li .flag { color:#b42318; }
+  section { display:flex; flex-direction:column; overflow:auto; padding:14px; gap:10px; }
+  .frame { background:#fff; border:1px solid var(--line); border-radius:10px; overflow:hidden; flex-shrink:0; }
+  iframe { width:100%; border:0; height:600px; display:block; }
+  .log { background:#0f172a; color:#cbd5e1; border-radius:10px; padding:10px; font:11px/1.4 ui-monospace, Consolas, monospace;
+         max-height:180px; overflow:auto; white-space:pre-wrap; flex-shrink:0; }
+  .hint { color:var(--muted); }
+</style>
+</head>
+<body>
+<aside>
+  <header>
+    <h1>case-review · demo host</h1>
+    <p>Host MCP Apps: list_cases → review_case → iframe ui://</p>
+    <input id="filter" placeholder="Lọc theo case_id hoặc primary_issue">
+  </header>
+  <ul id="cases"></ul>
+</aside>
+<section>
+  <div class="hint" id="hint">Chọn một case bên trái để mở màn hình duyệt.</div>
+  <div class="frame"><iframe id="app" sandbox="allow-scripts" title="case-review app"></iframe></div>
+  <div class="log" id="log"></div>
+</section>
+<script>
+"use strict";
+// ---------------------------------------------------------------------------
+// Tác dụng: Trạng thái host: danh sách case, tool, kết quả review đang mở.
+// Đầu vào: không có. Đầu ra: biến module.
+// ---------------------------------------------------------------------------
+const frame = document.getElementById("app");
+let allCases = [];
+let toolMeta = {};
+let pendingResult = null;
+
+// ---------------------------------------------------------------------------
+// Tác dụng: Ghi một dòng vào log JSON-RPC để thấy giao thức host ↔ view.
+// Đầu vào: dir (chiều), msg (object). Đầu ra: không có.
+// ---------------------------------------------------------------------------
+function log(dir, msg) {
+  const box = document.getElementById("log");
+  const brief = { id: msg.id, method: msg.method };
+  if (msg.result) brief.result = msg.method ? undefined : "…";
+  box.textContent += dir + " " + JSON.stringify(brief) + "\n";
+  box.scrollTop = box.scrollHeight;
+}
+
+// ---------------------------------------------------------------------------
+// Tác dụng: Gọi tool MCP qua API của host, với vai trò model hoặc app.
+// Đầu vào: name, args, caller. Đầu ra: Promise CallToolResult (JSON).
+// ---------------------------------------------------------------------------
+async function callTool(name, args, caller) {
+  const res = await fetch("/api/call", { method: "POST", headers: { "content-type": "application/json" },
+                                         body: JSON.stringify({ name, arguments: args, caller }) });
+  const body = await res.json();
+  if (!res.ok) throw new Error(body.error || res.statusText);
+  return body;
+}
+
+// ---------------------------------------------------------------------------
+// Tác dụng: Gửi message JSON-RPC vào iframe view.
+// Đầu vào: msg. Đầu ra: không có.
+// ---------------------------------------------------------------------------
+function toView(msg) {
+  log("host → view", msg);
+  frame.contentWindow.postMessage(msg, "*");
+}
+
+// ---------------------------------------------------------------------------
+// Tác dụng: Vẽ danh sách case theo bộ lọc.
+// Đầu vào: không có (đọc allCases và ô lọc). Đầu ra: không có.
+// ---------------------------------------------------------------------------
+function drawCases() {
+  const q = document.getElementById("filter").value.trim().toLowerCase();
+  const ul = document.getElementById("cases");
+  ul.replaceChildren();
+  allCases.filter(c => !q || c.case_id.toLowerCase().includes(q) || (c.primary_issue || "").includes(q))
+    .forEach(c => {
+      const li = document.createElement("li");
+      li.dataset.caseId = c.case_id;
+      const b = document.createElement("b"); b.textContent = c.case_id;
+      const s = document.createElement("span");
+      s.textContent = c.primary_issue + " · " + c.case_status + " · " + c.refund_brl + " BRL";
+      li.append(b, s);
+      if (c.flagged) { const f = document.createElement("span"); f.className = "flag"; f.textContent = "⚑ đã đánh dấu"; li.append(f); }
+      li.addEventListener("click", () => openCase(c.case_id));
+      ul.append(li);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Tác dụng: Mở một case: gọi review_case (vai trò model), đọc resource UI mà
+//   tool trỏ tới, nạp HTML vào iframe sandbox; kết quả tool được gửi cho
+//   view sau khi view bắt tay xong.
+// Đầu vào: caseId. Đầu ra: Promise.
+// ---------------------------------------------------------------------------
+async function openCase(caseId) {
+  document.querySelectorAll("li").forEach(li => li.classList.toggle("active", li.dataset.caseId === caseId));
+  document.getElementById("hint").textContent = "review_case(" + caseId + ")";
+  const result = await callTool("review_case", { case_id: caseId }, "model");
+  const uri = toolMeta.review_case.ui.resourceUri;
+  const res = await (await fetch("/api/resource?uri=" + encodeURIComponent(uri))).json();
+  document.getElementById("hint").textContent = "review_case(" + caseId + ") → " + uri + " (" + res.mimeType + ")";
+  pendingResult = { args: { case_id: caseId }, result };
+  frame.srcdoc = res.text;
+}
+
+// ---------------------------------------------------------------------------
+// Tác dụng: Nhận JSON-RPC từ view (chỉ từ iframe của host): trả lời
+//   ui/initialize, gửi tool-input + tool-result khi view báo initialized,
+//   chuyển tools/call (vai trò app) tới server, đổi chiều cao khi size-changed.
+// Đầu vào: event (MessageEvent). Đầu ra: không có.
+// ---------------------------------------------------------------------------
+window.addEventListener("message", async event => {
+  if (event.source !== frame.contentWindow) return;
+  const msg = event.data;
+  if (!msg || msg.jsonrpc !== "2.0") return;
+  log("view → host", msg);
+  if (msg.method === "ui/initialize") {
+    toView({ jsonrpc: "2.0", id: msg.id, result: {
+      protocolVersion: "2026-01-26", hostInfo: { name: "case-review-demo-host", version: "1.0.0" },
+      hostCapabilities: { serverTools: {} }, hostContext: { theme: "light", displayMode: "inline" } } });
+  } else if (msg.method === "ui/notifications/initialized" && pendingResult) {
+    toView({ jsonrpc: "2.0", method: "ui/notifications/tool-input", params: { arguments: pendingResult.args } });
+    toView({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: pendingResult.result });
+  } else if (msg.method === "tools/call") {
+    try {
+      const result = await callTool(msg.params.name, msg.params.arguments, "app");
+      toView({ jsonrpc: "2.0", id: msg.id, result });
+      if (msg.params.name === "flag_case") await loadCases();
+    } catch (err) {
+      toView({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: err.message } });
+    }
+  } else if (msg.method === "ui/notifications/size-changed") {
+    frame.style.height = Math.max(300, Math.ceil(msg.params.height)) + "px";
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Tác dụng: Nạp danh sách case bằng tool list_cases (vai trò model).
+// Đầu vào: không có. Đầu ra: Promise.
+// ---------------------------------------------------------------------------
+async function loadCases() {
+  const result = await callTool("list_cases", {}, "model");
+  allCases = result.structuredContent.cases;
+  drawCases();
+  if (pendingResult) document.querySelectorAll("li").forEach(li =>
+    li.classList.toggle("active", li.dataset.caseId === pendingResult.args.case_id));
+}
+
+// ---------------------------------------------------------------------------
+// Tác dụng: Khởi động host: lấy _meta của tool, nạp danh sách case, mở case
+//   trong ?case= nếu có (deep link).
+// Đầu vào: URL. Đầu ra: Promise.
+// ---------------------------------------------------------------------------
+(async () => {
+  const tools = (await (await fetch("/api/tools")).json()).tools;
+  tools.forEach(t => { toolMeta[t.name] = t._meta || {}; });
+  document.getElementById("filter").addEventListener("input", drawCases);
+  await loadCases();
+  const deepLink = new URLSearchParams(location.search).get("case");
+  if (deepLink) await openCase(deepLink);
+})();
+</script>
+</body>
+</html>

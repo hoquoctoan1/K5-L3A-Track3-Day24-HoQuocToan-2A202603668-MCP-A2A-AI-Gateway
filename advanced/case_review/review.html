@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Case review</title>
+<style>
+  /* Tác dụng: giao diện gọn, tự chứa (không tải gì từ CDN). */
+  :root { --fg:#1d2433; --muted:#667085; --line:#e4e7ec; --bg:#fff; --soft:#f6f7f9;
+          --ok:#1f7a4d; --warn:#b54708; --bad:#b42318; --accent:#2e548a; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+         color:var(--fg); background:var(--bg); }
+  main { padding:16px 18px; max-width:980px; }
+  h1 { font-size:18px; margin:0 0 2px; }
+  h2 { font-size:13px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted);
+       margin:18px 0 6px; }
+  .sub { color:var(--muted); margin:0 0 10px; }
+  .chips { display:flex; flex-wrap:wrap; gap:6px; }
+  .chip { border:1px solid var(--line); border-radius:999px; padding:2px 10px; background:var(--soft); }
+  .chip.action_required { border-color:#fec84b; background:#fffaeb; color:var(--warn); }
+  .chip.no_action { border-color:#a6f4c5; background:#ecfdf3; color:var(--ok); }
+  .chip.needs_investigation, .chip.bad { border-color:#fda29b; background:#fef3f2; color:var(--bad); }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:8px; }
+  .stat { border:1px solid var(--line); border-radius:8px; padding:8px 10px; }
+  .stat b { display:block; font-size:18px; }
+  .stat span { color:var(--muted); font-size:12px; }
+  table { border-collapse:collapse; width:100%; }
+  th, td { text-align:left; padding:5px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { font-size:12px; color:var(--muted); font-weight:600; }
+  td.mono, .mono { font-family:ui-monospace, Consolas, monospace; font-size:12px; word-break:break-all; }
+  tr.unlinked td { background:#fef3f2; color:var(--bad); }
+  .empty { color:var(--muted); font-style:italic; }
+  .flagbox { display:flex; gap:8px; align-items:center; flex-wrap:wrap; padding:10px;
+             border:1px solid var(--line); border-radius:8px; background:var(--soft); }
+  select, button { font:inherit; padding:5px 10px; border-radius:6px; border:1px solid var(--line); }
+  button { background:var(--accent); color:#fff; border-color:var(--accent); cursor:pointer; }
+  button:disabled { opacity:.5; cursor:default; }
+  #status { color:var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <h1 id="title">Case review</h1>
+  <p class="sub" id="subtitle">Đang chờ dữ liệu từ host…</p>
+  <div class="chips" id="chips"></div>
+
+  <h2>Tài chính</h2>
+  <div class="grid" id="stats"></div>
+  <table id="refunds"></table>
+
+  <h2>Bên chịu trách nhiệm · hành động</h2>
+  <div class="chips" id="parties"></div>
+
+  <h2>Xung đột nguồn dữ liệu</h2>
+  <table id="conflicts"></table>
+
+  <h2>Evidence → agent đã dùng</h2>
+  <table id="evidence"></table>
+
+  <h2>Timeline trace</h2>
+  <table id="timeline"></table>
+
+  <h2>Duyệt</h2>
+  <div class="flagbox">
+    <span>Cờ hiện có:</span><span id="flags" class="chips"></span>
+    <select id="reason">
+      <option>NEEDS_HUMAN_REVIEW</option>
+      <option>WRONG_PRIMARY_ISSUE</option>
+      <option>REFUND_AMOUNT_DOUBT</option>
+      <option>EVIDENCE_UNLINKED</option>
+    </select>
+    <button id="flag" disabled>Đánh dấu case</button>
+    <span id="status"></span>
+  </div>
+</main>
+<script>
+"use strict";
+// ---------------------------------------------------------------------------
+// Tác dụng: Trạng thái của view: id request JSON-RPC tiếp theo, các request
+//   đang chờ trả lời, và case đang hiển thị.
+// Đầu vào: không có. Đầu ra: biến module.
+// ---------------------------------------------------------------------------
+let nextId = 1;
+const pending = new Map();
+let current = null;
+
+// ---------------------------------------------------------------------------
+// Tác dụng: Gửi request JSON-RPC tới host qua postMessage.
+// Đầu vào: method, params. Đầu ra: Promise resolve result / reject error.
+// ---------------------------------------------------------------------------
+function request(method, params) {
+  const id = nextId++;
+  window.parent.postMessage({ jsonrpc: "2.0", id, method, params }, "*");
+  return new Promise((resolve, reject) => pending.set(id, { resolve, reject }));
+}
+
+// ---------------------------------------------------------------------------
+// Tác dụng: Gửi notification JSON-RPC (không chờ trả lời) tới host.
+// Đầu vào: method, params. Đầu ra: không có.
+// ---------------------------------------------------------------------------
+function notify(method, params) {
+  window.parent.postMessage({ jsonrpc: "2.0", method, params }, "*");
+}
+
+// ---------------------------------------------------------------------------
+// Tác dụng: Tạo phần tử DOM với text an toàn (chỉ textContent, không innerHTML).
+// Đầu vào: tag, text, className. Đầu ra: HTMLElement.
+// ---------------------------------------------------------------------------
+function el(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  if (className) node.className = className;
+  return node;
+}
+
+// ---------------------------------------------------------------------------
+// Tác dụng: Vẽ một bảng từ danh sách hàng.
+// Đầu vào: table (phần tử), headers (tên cột), rows (mảng mảng giá trị),
+//   rowClass (hàm trả class cho từng hàng, tuỳ chọn), mono (index cột monospace).
+// Đầu ra: không có; thay nội dung bảng.
+// ---------------------------------------------------------------------------
+function drawTable(table, headers, rows, rowClass, mono) {
+  table.replaceChildren();
+  if (!rows.length) { const tr = el("tr"); tr.append(el("td", "Không có", "empty")); table.append(tr); return; }
+  const head = el("tr");
+  headers.forEach(h => head.append(el("th", h)));
+  table.append(head);
+  rows.forEach((row, i) => {
+    const tr = el("tr", null, rowClass ? rowClass(i) : "");
+    row.forEach((value, c) => tr.append(el("td", value ?? "—", (mono || []).includes(c) ? "mono" : "")));
+    table.append(tr);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Tác dụng: Hiển thị danh sách cờ duyệt của case.
+// Đầu vào: flags (mảng reason_code). Đầu ra: không có.
+// ---------------------------------------------------------------------------
+function drawFlags(flags) {
+  const box = document.getElementById("flags");
+  box.replaceChildren();
+  if (!flags.length) box.append(el("span", "chưa có", "empty"));
+  flags.forEach(f => box.append(el("span", f, "chip bad")));
+}
+
+// ---------------------------------------------------------------------------
+// Tác dụng: Vẽ toàn bộ màn hình duyệt từ structuredContent của review_case.
+// Đầu vào: r (dữ liệu duyệt). Đầu ra: không có.
+// ---------------------------------------------------------------------------
+function render(r) {
+  current = r;
+  const a = r.assessment || {};
+  document.getElementById("title").textContent = "Duyệt case " + r.case_id;
+  document.getElementById("subtitle").textContent =
+    r.timeline.length + " trace event · " + r.evidence.length + " evidence ref · " +
+    r.unlinked_refs.length + " ref không liên kết";
+  const chips = document.getElementById("chips");
+  chips.replaceChildren(el("span", a.primary_issue, "chip"),
+                        el("span", a.case_status, "chip " + a.case_status),
+                        el("span", "confidence " + a.confidence, "chip"));
+  if (r.unlinked_refs.length) chips.append(el("span", "có ref không liên kết", "chip bad"));
+
+  const stats = document.getElementById("stats");
+  stats.replaceChildren();
+  [["Đề xuất hoàn (BRL)", r.recommended_refund_brl], ["Dòng hoàn tiền", r.refund_lines.length],
+   ["Xung đột nguồn", r.data_conflicts.length]].forEach(([label, value]) => {
+    const box = el("div", null, "stat"); box.append(el("b", value), el("span", label)); stats.append(box);
+  });
+  drawTable(document.getElementById("refunds"), ["reason_code", "amount_brl", "entity_id"],
+            r.refund_lines.map(l => [l.reason_code, l.amount_brl, l.entity_id]), null, [2]);
+
+  const parties = document.getElementById("parties");
+  parties.replaceChildren();
+  r.responsible_parties.forEach(p => parties.append(el("span", p.party_type + ": " + (p.party_id ?? "—"), "chip")));
+  if (!r.responsible_parties.length) parties.append(el("span", "không có bên chịu trách nhiệm", "chip"));
+  r.resolution_actions.forEach(x => parties.append(el("span", x, "chip")));
+
+  drawTable(document.getElementById("conflicts"), ["field", "sources", "selected", "resolution"],
+            r.data_conflicts.map(c => [c.field, (c.sources || []).join(", "), c.selected_source, c.resolution_code]));
+  drawTable(document.getElementById("evidence"), ["evidence_ref", "tool_result_consumed bởi"],
+            r.evidence.map(e => [e.evidence_ref, e.consumed_by]),
+            i => (r.evidence[i].linked ? "" : "unlinked"), [0]);
+  drawTable(document.getElementById("timeline"), ["thời gian", "actor", "event_type", "target", "decision / tool"],
+            r.timeline.map(t => [(t.at || "").replace("T", " ").replace("Z", ""), t.actor, t.event_type, t.target, t.decision_code]));
+  drawFlags(r.flags || []);
+  document.getElementById("flag").disabled = false;
+  requestAnimationFrame(reportSize);
+}
+
+// ---------------------------------------------------------------------------
+// Tác dụng: Xử lý message từ host: response cho request đang chờ, hoặc
+//   notification tool-input / tool-result. Bỏ qua message không đến từ host.
+// Đầu vào: event (MessageEvent). Đầu ra: không có.
+// ---------------------------------------------------------------------------
+window.addEventListener("message", event => {
+  if (event.source !== window.parent) return;
+  const msg = event.data;
+  if (!msg || msg.jsonrpc !== "2.0") return;
+  if (msg.id !== undefined && pending.has(msg.id) && !msg.method) {
+    const { resolve, reject } = pending.get(msg.id);
+    pending.delete(msg.id);
+    if (msg.error) reject(new Error(msg.error.message || "error")); else resolve(msg.result);
+    return;
+  }
+  if (msg.method === "ui/notifications/tool-input") {
+    const args = (msg.params && msg.params.arguments) || {};
+    document.getElementById("subtitle").textContent = "Đang mở " + (args.case_id || "case") + "…";
+  } else if (msg.method === "ui/notifications/tool-result") {
+    const result = msg.params || {};
+    if (result.isError || !result.structuredContent) {
+      document.getElementById("subtitle").textContent = "Tool lỗi: không có dữ liệu duyệt.";
+      return;
+    }
+    render(result.structuredContent);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Tác dụng: Nút "Đánh dấu case": gọi tool flag_case qua host (tools/call),
+//   cập nhật danh sách cờ. Idempotent ở phía server.
+// Đầu vào: click của người dùng. Đầu ra: không có.
+// ---------------------------------------------------------------------------
+document.getElementById("flag").addEventListener("click", async () => {
+  if (!current) return;
+  const reason = document.getElementById("reason").value;
+  const status = document.getElementById("status");
+  status.textContent = "Đang ghi…";
+  try {
+    const result = await request("tools/call", { name: "flag_case", arguments: { case_id: current.case_id, reason_code: reason } });
+    if (result.isError) throw new Error("flag_case bị từ chối");
+    const data = result.structuredContent || {};
+    if (!current.flags.includes(reason)) current.flags.push(reason);
+    drawFlags(current.flags);
+    status.textContent = data.created ? "Đã đánh dấu " + reason : "Cờ " + reason + " đã có từ trước";
+  } catch (err) {
+    status.textContent = "Lỗi: " + err.message;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Tác dụng: Báo host khi kích thước nội dung đổi (ui/notifications/size-changed).
+// Đầu vào: ResizeObserver callback. Đầu ra: không có.
+// ---------------------------------------------------------------------------
+function reportSize() {
+  notify("ui/notifications/size-changed",
+         { width: document.documentElement.scrollWidth, height: document.documentElement.scrollHeight });
+}
+new ResizeObserver(reportSize).observe(document.documentElement);
+new ResizeObserver(reportSize).observe(document.querySelector("main"));
+
+// ---------------------------------------------------------------------------
+// Tác dụng: Bắt tay với host: ui/initialize rồi ui/notifications/initialized.
+// Đầu vào: không có. Đầu ra: không có.
+// ---------------------------------------------------------------------------
+request("ui/initialize", {
+  protocolVersion: "2026-01-26",
+  appInfo: { name: "case-review", version: "1.0.0" },
+  appCapabilities: {}
+}).then(() => notify("ui/notifications/initialized", {}))
+  .catch(err => { document.getElementById("subtitle").textContent = "Không bắt tay được với host: " + err.message; });
+</script>
+</body>
+</html>

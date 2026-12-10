@@ -183,7 +183,8 @@ AI đã dùng (công cụ, cho phần nào), tài liệu đã đọc, người �
 - **AI**: Claude Code (model Claude Opus 5.5) trong VS Code: giải thích kiến trúc, MCP và giao tiếp
   giữa các agent; viết `src/student_agent/workflow.py` (CP1–CP3: Coordinator, 5 agent chuyên trách,
   Verifier); sửa lỗi `MCP_API_KEY` trong `.env`; chạy 3 thí nghiệm `fault`, `day24 simulate`, lần chạy
-  `final`; soạn `ARCHITECTURE.md` và bản nháp báo cáo này. Tôi đã đọc lại code và số liệu.
+  `final`; soạn `ARCHITECTURE.md` và bản nháp báo cáo này; viết hai bài bonus trong `advanced/` (code, test,
+  script quay demo). Tôi đã đọc lại code và số liệu.
 - **Tài liệu**: `README.md`, `docs/GUIDE.md`, `CHECKPOINTS.md`, `RUBRIC.md`,
   `contracts/schemas/l3a-output-v2.schema.json`, `trace-event-v1.schema.json`,
   `src/student_agent/resilience.py`, nội dung `get_policy` của mock server.
@@ -191,4 +192,40 @@ AI đã dùng (công cụ, cho phần nào), tài liệu đã đọc, người �
 
 ## 6. Bonus (nếu làm)
 
-Không làm bài bonus (MCP Apps, AG-UI).
+Làm cả hai bài bonus, code trong `advanced/`, hướng dẫn chạy ở
+[`advanced/README.md`](../../advanced/README.md). Test: `python -m pytest -q advanced/tests` →
+13 passed (client in-process, nguồn MCP giả; không cần mock server).
+
+### 6.1 MCP Apps: màn hình duyệt case (`advanced/case_review/`)
+
+- Server `case-review` (khác Evidence Gateway, chỉ đọc `outputs/` + `traces/`): `review_case`
+  gắn `ui://case-review/review.html` (MIME `text/html;profile=mcp-app`), `flag_case` chỉ cho UI
+  (`visibility=["app"]`, ghi `review/flags.jsonl`, idempotent), `list_cases`, `list_flagged`.
+- `review_case` liên kết từng `evidence_ref` của output với agent đã `tool_result_consumed` nó và
+  liệt kê ref "không liên kết". Trên 100 output của lần chạy `final`: 0 ref không liên kết.
+- Bảo vệ: `case_id` kiểm bằng `CASE_ID_PATTERN` (test 4 biến thể path traversal, gồm
+  `../secrets`); `reason_code` theo `^[A-Z][A-Z0-9_]{2,79}$`; UI render bằng `textContent`, chỉ nhận
+  message từ `window.parent`, không tải từ CDN.
+- Demo bằng host tự viết `demo_host.py` (MCP client in-process, iframe `sandbox="allow-scripts"`,
+  JSON-RPC qua `postMessage`), chụp bằng Edge headless qua DevTools (`advanced/demo/cdp_demo.py`):
+  duyệt 3 case và bấm nút "Đánh dấu case" trong UI cho `L3A_MOCK_022`
+  (`REFUND_AMOUNT_DOUBT`, vì trách nhiệm chia cho 2 seller như phân tích ở mục 3.3).
+
+![MCP Apps: L3A_MOCK_007](../../advanced/screenshots/mcp_apps_L3A_MOCK_007.png)
+![MCP Apps: L3A_MOCK_021](../../advanced/screenshots/mcp_apps_L3A_MOCK_021.png)
+![MCP Apps: L3A_MOCK_022](../../advanced/screenshots/mcp_apps_L3A_MOCK_022.png)
+![MCP Apps: L3A_MOCK_022 sau khi đánh dấu](../../advanced/screenshots/mcp_apps_L3A_MOCK_022_flagged.png)
+
+### 6.2 AG-UI: tiến trình agent theo thời gian thực (`advanced/agui/`)
+
+- Không sửa `solve_case`: `ObservingGateway` (bọc `ResilientGateway`) phát `TOOL_CALL_START/ARGS/
+  END/RESULT` (RESULT chỉ gồm `evidence_ref`, `domain`, `found`); `ObservingSource` (bọc nguồn MCP
+  thô) phát `STATE_DELTA /retries/-` mỗi lần gửi bị lỗi; `ObservingTrace` (bọc `TraceWriter`, ghi
+  `traces/agui-trace.jsonl`) phát `STEP_STARTED/FINISHED` và `STATE_DELTA /timeline/-`.
+- Frontend tự parse SSE từ `fetch` và tự áp JSON Patch; khung chat trả lời chỉ từ output của cùng
+  `threadId` (không LLM).
+- Demo với `day24 mock-server --fault-rate 0.05` (audit riêng `mock-data/demo-audit.jsonl`): case
+  `L3A_MOCK_022`, `get_shipment` lỗi 503 ở lần 1, retry và vẫn hoàn tất (`late_delivery_seller`,
+  hoàn 32,65 BRL); sau đó hỏi 3 câu "Hoàn bao nhiêu?", "Ai chịu trách nhiệm?", "Bằng chứng nào?".
+
+![AG-UI: L3A_MOCK_022 với fault-rate 0.05](../../advanced/screenshots/agui_L3A_MOCK_022_retry.png)
