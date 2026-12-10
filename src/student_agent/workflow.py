@@ -54,6 +54,25 @@ POLICY_RULES: dict[str, tuple[str, str]] = {
 }
 
 # ---------------------------------------------------------------------------
+# Tác dụng: Miền evidence liên quan tới từng primary_issue (theo bảng 11 loại
+#   vấn đề trong docs/GUIDE.md, cộng policy đã áp dụng). Output chỉ trích dẫn
+#   evidence thuộc các miền này để không trích ref không liên quan.
+# Đầu vào: không có.
+# Đầu ra: dict {primary_issue: tập domain}.
+# ---------------------------------------------------------------------------
+RELEVANT_DOMAINS: dict[str, frozenset[str]] = {
+    "canceled_order_paid": frozenset({"order", "payment", "policy"}),
+    "unavailable_order_paid": frozenset({"order", "item", "payment", "policy"}),
+    "late_delivery_seller": frozenset({"order", "item", "shipment", "policy"}),
+    "late_delivery_logistics": frozenset({"order", "item", "shipment", "policy"}),
+    "valid_split_payment": frozenset({"order", "item", "payment", "policy"}),
+    "payment_mismatch": frozenset({"order", "item", "payment", "policy"}),
+    "duplicate_charge": frozenset({"order", "payment", "policy"}),
+    "refund_pending": frozenset({"order", "refund", "policy"}),
+    "refund_failed": frozenset({"order", "refund", "policy"}),
+}
+
+# ---------------------------------------------------------------------------
 # Tác dụng: Luật từ khoá để Coordinator đoán khách đang khiếu nại về gì.
 #   Chỉ dùng để GIAO VIỆC cho đúng agent, không dùng để kết luận (kết luận
 #   luôn dựa trên evidence từ MCP).
@@ -87,6 +106,7 @@ class CaseContext:
     gateway: ResilientGateway
     trace: TraceWriter
     used_refs: list[str] = field(default_factory=list)
+    ref_domains: dict[str, str] = field(default_factory=dict)
     seen_ids: set[str] = field(default_factory=set)
 
     # -----------------------------------------------------------------------
@@ -100,7 +120,7 @@ class CaseContext:
 
     # -----------------------------------------------------------------------
     # Tác dụng: Agent gọi một tool MCP qua gateway, ghi tool_result_consumed
-    #   và lưu evidence_ref vào used_refs.
+    #   và lưu evidence_ref (kèm domain) vào used_refs / ref_domains.
     # Đầu vào: agent (ai gọi), tool (tên tool), **args (tham số tool).
     # Đầu ra: dict evidence {evidence_ref, data, ...}. Raise GatewayError nếu
     #   nguồn không truy cập được (CLI sẽ ghi fallback cho cả case).
@@ -112,6 +132,7 @@ class CaseContext:
                         tool_name=tool, evidence_refs=[ref])
         if ref not in self.used_refs:
             self.used_refs.append(ref)
+            self.ref_domains[ref] = evidence.get("domain", "")
         return evidence
 
     # -----------------------------------------------------------------------
@@ -479,8 +500,21 @@ async def policy_agent(ctx: CaseContext, topic: str, rule_key: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Tác dụng: Chọn evidence_ref để trích dẫn trong output theo primary_issue.
+# Đầu vào: ctx (used_refs, ref_domains), issue (primary_issue).
+# Đầu ra: list evidence_ref (giữ thứ tự nhận, tối đa 30).
+# ---------------------------------------------------------------------------
+def _cited_refs(ctx: CaseContext, issue: str) -> list[str]:
+    domains = RELEVANT_DOMAINS.get(issue)
+    refs = [r for r in ctx.used_refs if domains is None or ctx.ref_domains.get(r) in domains]
+    return refs[:30]
+
+
+# ---------------------------------------------------------------------------
 # Tác dụng: Coordinator ghép finding thành output đúng schema
-#   day24-l3a-output-v2.
+#   day24-l3a-output-v2. evidence_refs chỉ gồm ref thuộc miền liên quan tới
+#   primary_issue (RELEVANT_DOMAINS); unsupported_claim / insufficient_evidence
+#   giữ mọi ref đã dùng vì chúng là căn cứ bác bỏ / căn cứ "không tìm thấy".
 # Đầu vào:
 #   - ctx: CaseContext (case_id, used_refs).
 #   - order_id: mã đơn (có thể None).
@@ -510,7 +544,7 @@ def _build_output(ctx: CaseContext, order_id: str | None, order: dict[str, Any],
             "ranked_causes": [{"cause_code": finding["cause_code"], "rank": 1}],
             "responsible_parties": finding["parties"],
         },
-        "evidence_refs": list(ctx.used_refs),
+        "evidence_refs": _cited_refs(ctx, finding["primary_issue"]),
         "data_conflicts": finding["data_conflicts"],
         "financial_resolution": {
             "currency": "BRL",
